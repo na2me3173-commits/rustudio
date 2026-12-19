@@ -12,11 +12,17 @@
 //! the uploaded meshes ended up (Shared/GunMeshes: same sizes and centres,
 //! "turned 180 degrees about Y"). Materials give the part its Color; an
 //! embedded texture (Video content) becomes the MeshPart's TextureID.
+//!
+//! Skinned files (a Skin deformer with clusters, as Blender writes for an
+//! armature plus Armature-modifier meshes) are read as a rig: the limb nodes
+//! become `Rig::bones` with their bind frames, each skinned mesh node carries
+//! its per-vertex weights, and `mesh_v4_skinned` writes the mesh with its
+//! bones and weights so a MeshPart can be driven by Bone instances.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Read;
 
-use glam::{DMat4, DVec3, Vec2, Vec3};
+use glam::{DMat4, DVec3, Mat3, Vec2, Vec3};
 
 #[derive(Debug, Clone)]
 #[allow(dead_code)] // every FBX property type is parsed; not all are read
@@ -275,6 +281,10 @@ pub struct Geometry {
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
     pub uvs: Vec<Vec2>,
+    /// The file's control point (vertex) each corner came from, one per
+    /// position; empty for geometry that did not come from an FBX. Skin
+    /// weights are stored per control point.
+    pub corner_vertex: Vec<u32>,
 }
 
 #[derive(Debug, Clone)]
@@ -286,6 +296,38 @@ pub struct ImportNode {
     pub color: Option<[f32; 3]>,
     /// Embedded texture bytes (PNG / JPEG / ...) and file name.
     pub texture: Option<(String, Vec<u8>)>,
+    /// Set when this node is a skeleton bone of a skinned file: its index in
+    /// `Rig::bones`. `import` still lists such nodes (as it always listed
+    /// empty nodes); `import_rig` callers turn them into Bones instead.
+    pub bone: Option<usize>,
+    /// Skin weights when this mesh is bound to the file's skeleton.
+    pub skin: Option<MeshSkin>,
+}
+
+/// A skeleton bone (an FBX limb node) with its bind frame in the space of
+/// the meshes' positions (Roblox axes, studs): rotation without scale, and
+/// position. Bones are listed parents first and have unique names.
+#[derive(Debug, Clone)]
+pub struct RigBone {
+    pub name: String,
+    /// Index of the parent bone in `Rig::bones` (None: a root bone).
+    pub parent: Option<usize>,
+    pub rot: Mat3,
+    pub pos: Vec3,
+}
+
+/// One mesh's skin weights: per FBX control point, the influences as
+/// (bone index into `Rig::bones`, weight).
+#[derive(Debug, Clone, Default)]
+pub struct MeshSkin {
+    pub weights: Vec<Vec<(u32, f32)>>,
+}
+
+/// An FBX file's nodes plus, for a skinned file, its skeleton.
+#[derive(Debug, Clone)]
+pub struct Rig {
+    pub nodes: Vec<ImportNode>,
+    pub bones: Vec<RigBone>,
 }
 
 pub(crate) fn vec3_prop(p: &HashMap<String, Vec<Prop>>, name: &str, default: DVec3) -> DVec3 {
@@ -441,6 +483,7 @@ fn geometry(g: &Node, m: DMat4) -> Geometry {
             let flat = (ps[1] - ps[0]).cross(ps[2] - ps[0]).normalize_or_zero();
             for (j, (v, c)) in tri.iter().enumerate() {
                 out.positions.push(ps[j]);
+                out.corner_vertex.push(*v as u32);
                 let n = layer_value(&n_map, &n_ref, &n_index, *c, *v, polygon)
                     .and_then(|i| {
                         Some(DVec3::new(
@@ -470,7 +513,34 @@ fn geometry(g: &Node, m: DMat4) -> Geometry {
 }
 
 /// The nodes Roblox's importer would make from an FBX file.
+///
+/// In a skinned file the skeleton's limb nodes are flagged in
+/// [`ImportNode::bone`]; [`import_rig`] also returns the bones and weights.
 pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
+    import_rig(bytes).map(|r| r.nodes)
+}
+
+/// The object's third property (a Model's subtype: Mesh, Null, LimbNode, …;
+/// a Deformer's: Skin, Cluster, …).
+fn kind_of<'a>(by_id: &HashMap<i64, &'a Node>, id: i64) -> &'a [u8] {
+    by_id
+        .get(&id)
+        .copied()
+        .and_then(|n| n.props.get(2))
+        .and_then(|p| p.as_str())
+        .unwrap_or_default()
+}
+
+fn is_kind(by_id: &HashMap<i64, &Node>, id: i64, kind: &str) -> bool {
+    kind_of(by_id, id) == kind.as_bytes()
+}
+
+fn is_limb_kind(kind: &[u8]) -> bool {
+    kind == b"LimbNode" || kind == b"Limb" || kind == b"Root"
+}
+
+/// `import`, plus the skeleton and skin weights of a skinned file.
+pub fn import_rig(bytes: &[u8]) -> Result<Rig, String> {
     let (_, top) = parse(bytes)?;
     let find = |name: &str| top.iter().find(|n| n.name == name);
     let objects = find("Objects").ok_or("FBX: no Objects section")?;
@@ -510,7 +580,46 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         String::from_utf8_lossy(s).into_owned()
     };
 
+    // Skin clusters: Geometry ← Deformer "Skin" ← Deformer "Cluster" ← the
+    // bone's Model. A cluster lists the control points its bone moves, their
+    // weights, and TransformLink: the bone's world matrix when it was bound.
+    struct Cluster<'a> {
+        geo: i64,
+        bone: Option<i64>,
+        link: Option<DMat4>,
+        node: &'a Node,
+    }
+    let mut clusters: Vec<Cluster> = Vec::new();
+    for o in &objects.kids {
+        if o.name != "Deformer" {
+            continue;
+        }
+        let Some(id) = o.props.first().and_then(|p| p.as_i64()) else { continue };
+        if !is_kind(&by_id, id, "Cluster") {
+            continue;
+        }
+        let Some(skin) = parent.get(&id).copied() else { continue };
+        if !is_kind(&by_id, skin, "Skin") {
+            continue;
+        }
+        let Some(geo) = parent.get(&skin).copied() else { continue };
+        let bone = children
+            .get(&id)
+            .and_then(|v| v.iter().copied().find(|c| is(*c, "Model")));
+        let link = <[f64; 16]>::try_from(floats(o.child("TransformLink")))
+            .ok()
+            .map(|a| DMat4::from_cols_array(&a));
+        clusters.push(Cluster { geo, bone, link, node: o });
+    }
+    let has_skin = clusters.iter().any(|c| c.bone.is_some());
+    let cluster_bones: HashSet<i64> = clusters.iter().filter_map(|c| c.bone).collect();
+
     let mut out = Vec::new();
+    // Per output node: its FBX id, FBX world matrix, geometry id, limb-ness.
+    let mut node_ids: Vec<i64> = Vec::new();
+    let mut node_world: Vec<DMat4> = Vec::new();
+    let mut node_geo: Vec<Option<i64>> = Vec::new();
+    let mut node_limb: Vec<bool> = Vec::new();
     // Depth-first from the root (id 0) through Model nodes.
     let mut stack: Vec<(i64, Option<usize>, DMat4)> = children
         .get(&0)
@@ -527,10 +636,8 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
         let props = node.props70();
         let world = parent_m * local_matrix(&props);
         let kids = children.get(&id).cloned().unwrap_or_default();
-        let geo = kids
-            .iter()
-            .find(|k| is(**k, "Geometry"))
-            .map(|g| geometry(by_id[g], to_roblox * world));
+        let geo_id = kids.iter().copied().find(|k| is(*k, "Geometry"));
+        let geo = geo_id.map(|g| geometry(by_id[&g], to_roblox * world));
         let mut color = None;
         let mut texture = None;
         if let Some(mat) = kids.iter().find(|k| is(**k, "Material")) {
@@ -573,7 +680,17 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
             mesh: if kind_mesh { geo } else { None },
             color,
             texture,
+            bone: None,
+            skin: None,
         });
+        node_ids.push(id);
+        node_world.push(world);
+        node_geo.push(geo_id);
+        node_limb.push(
+            has_skin
+                && geo_id.is_none()
+                && (cluster_bones.contains(&id) || is_limb_kind(kind_of(&by_id, id))),
+        );
         let me = out.len() - 1;
         for k in kids.iter().rev().filter(|k| is(**k, "Model")) {
             stack.push((*k, Some(me), world));
@@ -582,7 +699,101 @@ pub fn import(bytes: &[u8]) -> Result<Vec<ImportNode>, String> {
     if out.is_empty() {
         return Err("FBX: no models in the file".into());
     }
-    Ok(out)
+
+    // The skeleton: every limb node, parents first (the walk above is
+    // depth-first). A bone takes its bind frame from the cluster that links
+    // it; one no mesh is weighted to follows its parent's bind frame by the
+    // nodes' own relative transform.
+    let mut bones: Vec<RigBone> = Vec::new();
+    if has_skin {
+        let links: HashMap<i64, DMat4> =
+            clusters.iter().filter_map(|c| Some((c.bone?, c.link?))).collect();
+        let mut bind: Vec<DMat4> = Vec::new(); // per bone, in FBX world space
+        let mut bone_of_node: HashMap<i64, usize> = HashMap::new();
+        let mut seen: HashSet<String> = HashSet::new();
+        for i in 0..out.len() {
+            if !node_limb[i] {
+                continue;
+            }
+            // The nearest bone above: (its node, its bone index).
+            let mut up = out[i].parent;
+            let above = loop {
+                match up {
+                    Some(j) => match out[j].bone {
+                        Some(b) => break Some((j, b)),
+                        None => up = out[j].parent,
+                    },
+                    None => break None,
+                }
+            };
+            let bind_i = match links.get(&node_ids[i]) {
+                Some(m) => *m,
+                None => match above {
+                    Some((j, b)) => bind[b] * node_world[j].inverse() * node_world[i],
+                    None => node_world[i],
+                },
+            };
+            let m = to_roblox * bind_i;
+            let axis = |c: DVec3, fallback: Vec3| {
+                let v = c.normalize_or_zero();
+                if v == DVec3::ZERO { fallback } else { v.as_vec3() }
+            };
+            let rot = Mat3::from_cols(
+                axis(m.x_axis.truncate(), Vec3::X),
+                axis(m.y_axis.truncate(), Vec3::Y),
+                axis(m.z_axis.truncate(), Vec3::Z),
+            );
+            let pos = m.w_axis.truncate().as_vec3();
+            let idx = bones.len();
+            let mut name = out[i].name.clone();
+            if name.is_empty() {
+                name = format!("Bone_{idx}");
+            }
+            if !seen.insert(name.clone()) {
+                let mut k = 2;
+                loop {
+                    let candidate = format!("{name}_{k}");
+                    if seen.insert(candidate.clone()) {
+                        name = candidate;
+                        break;
+                    }
+                    k += 1;
+                }
+            }
+            out[i].name = name.clone();
+            out[i].bone = Some(idx);
+            bone_of_node.insert(node_ids[i], idx);
+            bind.push(bind_i);
+            bones.push(RigBone { name, parent: above.map(|(_, b)| b), rot, pos });
+        }
+
+        // Per-mesh weights, by control point.
+        for i in 0..out.len() {
+            let Some(gid) = node_geo[i] else { continue };
+            if out[i].mesh.is_none() {
+                continue;
+            }
+            let n_points = floats(by_id[&gid].child("Vertices")).len() / 3;
+            let mut weights: Vec<Vec<(u32, f32)>> = vec![Vec::new(); n_points];
+            for c in clusters.iter().filter(|c| c.geo == gid) {
+                let Some(b) = c.bone.and_then(|b| bone_of_node.get(&b).copied()) else {
+                    continue;
+                };
+                let idx = ints(c.node.child("Indexes"));
+                let w = floats(c.node.child("Weights"));
+                for (k, &vi) in idx.iter().enumerate() {
+                    let (Some(&wt), Ok(vi)) = (w.get(k), usize::try_from(vi)) else { continue };
+                    if wt > 0.0 && vi < n_points {
+                        weights[vi].push((b as u32, wt as f32));
+                    }
+                }
+            }
+            if weights.iter().any(|v| !v.is_empty()) {
+                out[i].skin = Some(MeshSkin { weights });
+            }
+        }
+    }
+    Ok(Rig { nodes: out, bones })
 }
 
 /// A Roblox "version 2.00" mesh holding de-indexed triangles.
@@ -611,71 +822,248 @@ pub fn mesh_v2(g: &Geometry) -> Vec<u8> {
     b
 }
 
+/// A Roblox "version 4.01" skinned mesh: `g`'s triangles (one vertex per
+/// corner), every bone of `bones` with its bind frame, and each corner's
+/// weights from `skin` (the four strongest influences, as u8 weights summing
+/// to 255; a corner with none follows bone 0). Faces are cut into subsets of
+/// at most 26 bones, the most a subset's bone table holds. Layout as read by
+/// `mesh::parse` (header, 40-byte vertices, 8-byte envelopes, faces, LOD
+/// offsets, bones, names, subsets).
+pub fn mesh_v4_skinned(g: &Geometry, skin: &MeshSkin, bones: &[RigBone]) -> Vec<u8> {
+    const SUBSET_BONES: usize = 26;
+    if bones.is_empty() {
+        return mesh_v2(g);
+    }
+    let corners = g.positions.len() / 3 * 3;
+    let faces = corners / 3;
+
+    // Per corner: four (bone, weight) slots, strongest first, weights sum 255.
+    let mut env: Vec<[(u16, u8); 4]> = Vec::with_capacity(corners);
+    for c in 0..corners {
+        let v = g.corner_vertex.get(c).map_or(c, |&v| v as usize);
+        let mut inf: Vec<(u32, f32)> = skin
+            .weights
+            .get(v)
+            .map(|w| {
+                w.iter()
+                    .copied()
+                    .filter(|&(b, w)| (b as usize) < bones.len() && w.is_finite() && w > 0.0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        inf.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        inf.truncate(4);
+        let sum: f32 = inf.iter().map(|x| x.1).sum();
+        let mut slots = [(0u16, 0u8); 4];
+        if inf.is_empty() || sum <= 0.0 {
+            slots[0] = (0, 255);
+        } else {
+            let mut total = 0u32;
+            for (k, &(b, w)) in inf.iter().enumerate() {
+                let q = ((w / sum) * 255.0).floor().clamp(0.0, 255.0) as u32;
+                slots[k] = (b as u16, q as u8);
+                total += q;
+            }
+            // The strongest slot takes the rounding remainder, so the
+            // weights sum to exactly 255 (the renderer does not renormalise).
+            slots[0].1 += 255u32.saturating_sub(total) as u8;
+        }
+        env.push(slots);
+    }
+
+    // Subsets: runs of faces whose bones fit one 26-entry table.
+    struct Subset {
+        first: usize,
+        faces: usize,
+        table: Vec<u16>,
+    }
+    let face_bones = |f: usize| -> Vec<u16> {
+        let mut v: Vec<u16> = Vec::new();
+        for c in f * 3..f * 3 + 3 {
+            for &(b, w) in &env[c] {
+                if w > 0 && !v.contains(&b) {
+                    v.push(b);
+                }
+            }
+        }
+        v
+    };
+    let finish = |first: usize, count: usize, mut table: Vec<u16>| {
+        table.sort_unstable();
+        Subset { first, faces: count, table }
+    };
+    let mut subsets: Vec<Subset> = Vec::new();
+    let mut cur: Vec<u16> = Vec::new();
+    let mut first = 0usize;
+    for f in 0..faces {
+        let fb = face_bones(f);
+        let mut merged = cur.clone();
+        for b in &fb {
+            if !merged.contains(b) {
+                merged.push(*b);
+            }
+        }
+        if merged.len() > SUBSET_BONES && f > first {
+            subsets.push(finish(first, f - first, std::mem::take(&mut cur)));
+            first = f;
+            merged = fb;
+        }
+        cur = merged;
+    }
+    if faces > 0 {
+        subsets.push(finish(first, faces - first, cur));
+    }
+
+    let mut names: Vec<u8> = Vec::new();
+    let mut name_at: Vec<u32> = Vec::with_capacity(bones.len());
+    for b in bones {
+        name_at.push(names.len() as u32);
+        names.extend(b.name.bytes().filter(|&c| c != 0));
+        names.push(0);
+    }
+
+    let u16b = |o: &mut Vec<u8>, v: u16| o.extend_from_slice(&v.to_le_bytes());
+    let u32b = |o: &mut Vec<u8>, v: u32| o.extend_from_slice(&v.to_le_bytes());
+    let f32b = |o: &mut Vec<u8>, v: f32| o.extend_from_slice(&v.to_le_bytes());
+
+    let mut o = Vec::with_capacity(24 + corners * 48 + faces * 12 + bones.len() * 60);
+    o.extend_from_slice(b"version 4.01\n");
+    u16b(&mut o, 24); // header size
+    u16b(&mut o, 0); // LOD type
+    u32b(&mut o, corners as u32);
+    u32b(&mut o, faces as u32);
+    u16b(&mut o, 2); // LOD offsets: one level, [0, faces]
+    u16b(&mut o, bones.len() as u16);
+    u32b(&mut o, names.len() as u32);
+    u16b(&mut o, subsets.len() as u16);
+    o.push(0); // high-quality LODs
+    o.push(0);
+    for c in 0..corners {
+        let p = g.positions[c];
+        let n = g.normals.get(c).copied().unwrap_or(Vec3::Y);
+        let uv = g.uvs.get(c).copied().unwrap_or(Vec2::ZERO);
+        for f in [p.x, p.y, p.z, n.x, n.y, n.z, uv.x, uv.y] {
+            f32b(&mut o, f);
+        }
+        o.extend_from_slice(&[0, 0, 0, 0]); // tangent
+        o.extend_from_slice(&[255, 255, 255, 255]); // colour
+    }
+    // Envelopes, in vertex order: the subsets are consecutive face runs and
+    // each corner is its own vertex, so walking the subsets walks the vertices.
+    for s in &subsets {
+        for c in s.first * 3..(s.first + s.faces) * 3 {
+            let slots = env[c];
+            let local = |b: u16| s.table.iter().position(|&t| t == b).unwrap_or(0) as u8;
+            let first_local = local(slots[0].0);
+            for &(b, w) in &slots {
+                o.push(if w > 0 { local(b) } else { first_local });
+            }
+            for &(_, w) in &slots {
+                o.push(w);
+            }
+        }
+    }
+    for c in 0..corners as u32 {
+        u32b(&mut o, c);
+    }
+    u32b(&mut o, 0);
+    u32b(&mut o, faces as u32);
+    for (i, b) in bones.iter().enumerate() {
+        u32b(&mut o, name_at[i]);
+        let parent = b.parent.filter(|&p| p < bones.len()).map_or(0xFFFF, |p| p as u16);
+        u16b(&mut o, parent);
+        u16b(&mut o, parent); // LOD parent
+        f32b(&mut o, 0.0); // culling
+        for row in 0..3 {
+            for col in 0..3 {
+                f32b(&mut o, b.rot.col(col)[row]);
+            }
+        }
+        for f in [b.pos.x, b.pos.y, b.pos.z] {
+            f32b(&mut o, f);
+        }
+    }
+    o.extend_from_slice(&names);
+    for s in &subsets {
+        u32b(&mut o, s.first as u32);
+        u32b(&mut o, s.faces as u32);
+        u32b(&mut o, (s.first * 3) as u32);
+        u32b(&mut o, (s.faces * 3) as u32);
+        u32b(&mut o, s.table.len() as u32);
+        for k in 0..SUBSET_BONES {
+            u16b(&mut o, s.table.get(k).copied().unwrap_or(0));
+        }
+    }
+    o
+}
+
+// A tiny binary-FBX writer (nodes with properties and children).
+struct N {
+    name: &'static str,
+    props: Vec<Prop>,
+    kids: Vec<N>,
+}
+fn n(name: &'static str, props: Vec<Prop>, kids: Vec<N>) -> N {
+    N { name, props, kids }
+}
+fn write(node: &N, out: &mut Vec<u8>) {
+    let start = out.len();
+    out.extend_from_slice(&[0; 12]);
+    out.push(node.name.len() as u8);
+    out.extend_from_slice(node.name.as_bytes());
+    let props_at = out.len();
+    for p in &node.props {
+        match p {
+            Prop::Int(i) => {
+                out.push(b'L');
+                out.extend_from_slice(&i.to_le_bytes());
+            }
+            Prop::Float(f) => {
+                out.push(b'D');
+                out.extend_from_slice(&f.to_le_bytes());
+            }
+            Prop::Str(s) => {
+                out.push(b'S');
+                out.extend_from_slice(&(s.len() as u32).to_le_bytes());
+                out.extend_from_slice(s);
+            }
+            Prop::Floats(v) => {
+                out.push(b'd');
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&((v.len() * 8) as u32).to_le_bytes());
+                for f in v {
+                    out.extend_from_slice(&f.to_le_bytes());
+                }
+            }
+            Prop::Ints(v) => {
+                out.push(b'i');
+                out.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                out.extend_from_slice(&0u32.to_le_bytes());
+                out.extend_from_slice(&((v.len() * 4) as u32).to_le_bytes());
+                for i in v {
+                    out.extend_from_slice(&(*i as i32).to_le_bytes());
+                }
+            }
+            _ => {}
+        }
+    }
+    let prop_len = (out.len() - props_at) as u32;
+    for k in &node.kids {
+        write(k, out);
+    }
+    if !node.kids.is_empty() {
+        out.extend_from_slice(&[0; 13]);
+    }
+    let end = out.len() as u32;
+    out[start..start + 4].copy_from_slice(&end.to_le_bytes());
+    out[start + 4..start + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
+    out[start + 8..start + 12].copy_from_slice(&prop_len.to_le_bytes());
+}
+
 /// A small binary FBX (7.4) for the self-test: a group "Pack" holding one box
 /// mesh "Crate" of `size_cm` centimetres, moved `at_cm` from the origin.
 pub fn sample(size_cm: [f64; 3], at_cm: [f64; 3]) -> Vec<u8> {
-    struct N {
-        name: &'static str,
-        props: Vec<Prop>,
-        kids: Vec<N>,
-    }
-    fn n(name: &'static str, props: Vec<Prop>, kids: Vec<N>) -> N {
-        N { name, props, kids }
-    }
-    fn write(node: &N, out: &mut Vec<u8>) {
-        let start = out.len();
-        out.extend_from_slice(&[0; 12]);
-        out.push(node.name.len() as u8);
-        out.extend_from_slice(node.name.as_bytes());
-        let props_at = out.len();
-        for p in &node.props {
-            match p {
-                Prop::Int(i) => {
-                    out.push(b'L');
-                    out.extend_from_slice(&i.to_le_bytes());
-                }
-                Prop::Float(f) => {
-                    out.push(b'D');
-                    out.extend_from_slice(&f.to_le_bytes());
-                }
-                Prop::Str(s) => {
-                    out.push(b'S');
-                    out.extend_from_slice(&(s.len() as u32).to_le_bytes());
-                    out.extend_from_slice(s);
-                }
-                Prop::Floats(v) => {
-                    out.push(b'd');
-                    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&((v.len() * 8) as u32).to_le_bytes());
-                    for f in v {
-                        out.extend_from_slice(&f.to_le_bytes());
-                    }
-                }
-                Prop::Ints(v) => {
-                    out.push(b'i');
-                    out.extend_from_slice(&(v.len() as u32).to_le_bytes());
-                    out.extend_from_slice(&0u32.to_le_bytes());
-                    out.extend_from_slice(&((v.len() * 4) as u32).to_le_bytes());
-                    for i in v {
-                        out.extend_from_slice(&(*i as i32).to_le_bytes());
-                    }
-                }
-                _ => {}
-            }
-        }
-        let prop_len = (out.len() - props_at) as u32;
-        for k in &node.kids {
-            write(k, out);
-        }
-        if !node.kids.is_empty() {
-            out.extend_from_slice(&[0; 13]);
-        }
-        let end = out.len() as u32;
-        out[start..start + 4].copy_from_slice(&end.to_le_bytes());
-        out[start + 4..start + 8].copy_from_slice(&(node.props.len() as u32).to_le_bytes());
-        out[start + 8..start + 12].copy_from_slice(&prop_len.to_le_bytes());
-    }
     let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
     let class_name = |name: &str, class: &str| {
         Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
@@ -786,9 +1174,227 @@ pub fn sample(size_cm: [f64; 3], at_cm: [f64; 3]) -> Vec<u8> {
     out
 }
 
+/// A tiny skinned FBX for tests: a triangle "Body" bound to a three-bone
+/// chain Root → Arm → Hand (Root and Arm have clusters; Hand has none, so
+/// its bind frame follows Arm's). Centimetres: Arm sits 100 up, Hand 200.
+#[cfg(test)]
+pub(crate) fn skinned_sample() -> Vec<u8> {
+    let s = |t: &str| Prop::Str(t.as_bytes().to_vec());
+    let named = |name: &str, class: &str| {
+        Prop::Str([name.as_bytes(), b"\x00\x01", class.as_bytes()].concat())
+    };
+    let lcl_translation = |v: [f64; 3]| {
+        n(
+            "Properties70",
+            vec![],
+            vec![n(
+                "P",
+                vec![
+                    s("Lcl Translation"),
+                    s("Lcl Translation"),
+                    s(""),
+                    s("A"),
+                    Prop::Float(v[0]),
+                    Prop::Float(v[1]),
+                    Prop::Float(v[2]),
+                ],
+                vec![],
+            )],
+        )
+    };
+    let model = |id: i64, name: &str, kind: &str, kids: Vec<N>| {
+        n("Model", vec![Prop::Int(id), named(name, "Model"), s(kind)], kids)
+    };
+    let identity_at = |x: f64, y: f64, z: f64| {
+        Prop::Floats(vec![
+            1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, x, y, z, 1.0,
+        ])
+    };
+    let cluster = |id: i64, link_y: f64, idx: Vec<i64>, w: Vec<f64>| {
+        n(
+            "Deformer",
+            vec![Prop::Int(id), named("", "SubDeformer"), s("Cluster")],
+            vec![
+                n("Indexes", vec![Prop::Ints(idx)], vec![]),
+                n("Weights", vec![Prop::Floats(w)], vec![]),
+                n("Transform", vec![identity_at(0.0, 0.0, 0.0)], vec![]),
+                n("TransformLink", vec![identity_at(0.0, link_y, 0.0)], vec![]),
+            ],
+        )
+    };
+    let link = |src: i64, dst: i64| n("C", vec![s("OO"), Prop::Int(src), Prop::Int(dst)], vec![]);
+    let top = vec![
+        n(
+            "Objects",
+            vec![],
+            vec![
+                n(
+                    "Geometry",
+                    vec![Prop::Int(10), named("Body", "Geometry"), s("Mesh")],
+                    vec![
+                        n(
+                            "Vertices",
+                            vec![Prop::Floats(vec![0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 100.0, 0.0])],
+                            vec![],
+                        ),
+                        n("PolygonVertexIndex", vec![Prop::Ints(vec![0, 1, -3])], vec![]),
+                    ],
+                ),
+                model(20, "Body", "Mesh", vec![]),
+                model(40, "Root", "LimbNode", vec![]),
+                model(41, "Arm", "LimbNode", vec![lcl_translation([0.0, 100.0, 0.0])]),
+                model(42, "Hand", "LimbNode", vec![lcl_translation([0.0, 100.0, 0.0])]),
+                n("Deformer", vec![Prop::Int(50), named("", "Deformer"), s("Skin")], vec![]),
+                cluster(51, 0.0, vec![0, 1], vec![1.0, 0.25]),
+                cluster(52, 100.0, vec![1, 2], vec![0.75, 1.0]),
+            ],
+        ),
+        n(
+            "Connections",
+            vec![],
+            vec![
+                link(10, 20),
+                link(20, 0),
+                link(40, 0),
+                link(41, 40),
+                link(42, 41),
+                link(50, 10),
+                link(51, 50),
+                link(52, 50),
+                link(40, 51),
+                link(41, 52),
+            ],
+        ),
+    ];
+    let mut out = Vec::new();
+    out.extend_from_slice(MAGIC);
+    out.extend_from_slice(&[0x1a, 0x00]);
+    out.extend_from_slice(&7400u32.to_le_bytes());
+    for t in &top {
+        write(t, &mut out);
+    }
+    out.extend_from_slice(&[0; 13]);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn bone(name: &str, parent: Option<usize>, pos: Vec3) -> RigBone {
+        RigBone { name: name.into(), parent, rot: Mat3::IDENTITY, pos }
+    }
+
+    #[test]
+    fn skinned_fbx_is_read_as_a_rig() {
+        let rig = import_rig(&skinned_sample()).unwrap();
+        let names: Vec<&str> = rig.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Root", "Arm", "Hand"]);
+        assert_eq!(rig.bones.iter().map(|b| b.parent).collect::<Vec<_>>(), [None, Some(0), Some(1)]);
+        // 100 cm up is one stud; the file's Y-up space is turned 180° about Y.
+        assert!((rig.bones[1].pos - Vec3::new(0.0, 1.0, 0.0)).length() < 1e-4);
+        // Hand has no cluster: Arm's bind frame plus its own offset.
+        assert!((rig.bones[2].pos - Vec3::new(0.0, 2.0, 0.0)).length() < 1e-4);
+        assert!((rig.bones[0].rot.x_axis - Vec3::new(-1.0, 0.0, 0.0)).length() < 1e-4);
+        assert_eq!(rig.nodes.iter().filter(|n| n.bone.is_some()).count(), 3);
+        let body = rig.nodes.iter().find(|n| n.name == "Body").unwrap();
+        assert!(body.mesh.is_some());
+        assert_eq!(body.mesh.as_ref().unwrap().corner_vertex, [0, 1, 2]);
+        let w = &body.skin.as_ref().unwrap().weights;
+        assert_eq!(w.len(), 3);
+        assert_eq!(w[0], [(0, 1.0)]);
+        assert_eq!(w[1], [(0, 0.25), (1, 0.75)]);
+        assert_eq!(w[2], [(1, 1.0)]);
+        // `import` still lists every node, bones flagged, as before.
+        assert_eq!(import(&skinned_sample()).unwrap().len(), rig.nodes.len());
+    }
+
+    #[test]
+    fn unskinned_fbx_has_no_bones() {
+        let rig = import_rig(&sample([100.0, 100.0, 100.0], [0.0, 0.0, 0.0])).unwrap();
+        assert!(rig.bones.is_empty());
+        assert!(rig.nodes.iter().all(|n| n.bone.is_none() && n.skin.is_none()));
+    }
+
+    #[test]
+    fn skinned_mesh_round_trips_through_the_parser() {
+        let g = Geometry {
+            positions: vec![
+                Vec3::new(0.0, 0.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(0.0, 1.0, 0.0),
+                Vec3::new(1.0, 0.0, 0.0),
+                Vec3::new(1.0, 1.0, 0.0),
+            ],
+            normals: vec![Vec3::Z; 6],
+            uvs: vec![Vec2::ZERO; 6],
+            corner_vertex: vec![0, 1, 2, 2, 1, 3],
+        };
+        let skin = MeshSkin {
+            weights: vec![
+                vec![(0, 1.0)],
+                vec![(0, 0.25), (1, 0.75)],
+                vec![(1, 1.0)],
+                vec![], // unweighted: follows bone 0
+            ],
+        };
+        let bones = [bone("Root", None, Vec3::ZERO), bone("Arm", Some(0), Vec3::new(0.0, 1.0, 0.0))];
+        let bytes = mesh_v4_skinned(&g, &skin, &bones);
+        let (mesh, _) = crate::mesh::parse_for_upload(&bytes).unwrap();
+        assert_eq!(mesh.positions, g.positions);
+        let s = mesh.skin.unwrap();
+        assert_eq!(s.bones.len(), 2);
+        assert_eq!(s.bones[0].name, "Root");
+        assert_eq!(s.bones[0].parent, None);
+        assert_eq!(s.bones[1].name, "Arm");
+        assert_eq!(s.bones[1].parent, Some(0));
+        assert_eq!(s.bones[1].pos, Vec3::new(0.0, 1.0, 0.0));
+        for ws in &s.vertex_weights {
+            assert_eq!(ws.iter().map(|&w| w as u32).sum::<u32>(), 255);
+        }
+        // Corner 1 is control point 1: strongest bone first.
+        assert_eq!(s.corner_bones[1][0], 1);
+        assert!((s.corner_weights[1].iter().sum::<f32>() - 1.0).abs() < 1e-4);
+        assert!((s.corner_weights[1][0] - 0.75).abs() < 0.01);
+        // Corner 5 is control point 3, which has no weights.
+        assert_eq!(s.corner_bones[5][0], 0);
+        assert!((s.corner_weights[5][0] - 1.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn skinned_mesh_with_many_bones_is_split_into_subsets() {
+        // 30 triangles, triangle k bound to bone k: more than one subset's 26.
+        let n = 30usize;
+        let mut positions = Vec::new();
+        for k in 0..n {
+            let x = k as f32;
+            positions.extend([Vec3::new(x, 0.0, 0.0), Vec3::new(x + 1.0, 0.0, 0.0), Vec3::new(x, 1.0, 0.0)]);
+        }
+        let g = Geometry {
+            normals: vec![Vec3::Z; positions.len()],
+            uvs: vec![Vec2::ZERO; positions.len()],
+            corner_vertex: (0..positions.len() as u32).collect(),
+            positions,
+        };
+        let skin = MeshSkin {
+            weights: (0..n * 3).map(|c| vec![((c / 3) as u32, 1.0)]).collect(),
+        };
+        let bones: Vec<RigBone> = (0..n)
+            .map(|k| bone(&format!("B{k}"), k.checked_sub(1), Vec3::new(k as f32, 0.0, 0.0)))
+            .collect();
+        let bytes = mesh_v4_skinned(&g, &skin, &bones);
+        // Two subsets: the header's subset count is the u16 at body offset 20.
+        let body = &bytes[b"version 4.01\n".len()..];
+        assert_eq!(u16::from_le_bytes([body[20], body[21]]), 2);
+        let (mesh, _) = crate::mesh::parse_for_upload(&bytes).unwrap();
+        let s = mesh.skin.unwrap();
+        assert_eq!(s.bones.len(), n);
+        for c in 0..n * 3 {
+            assert_eq!(s.corner_bones[c][0] as usize, c / 3, "corner {c}");
+            assert!((s.corner_weights[c][0] - 1.0).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn sample_round_trip() {

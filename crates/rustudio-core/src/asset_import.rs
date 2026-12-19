@@ -249,8 +249,8 @@ pub fn import_local_file(path: &Path, target: TargetKind) -> Result<WeakDom, Str
 // ---------------------------------------------------------------------------
 
 fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<WeakDom, String> {
-    let nodes = match fbx::import(bytes) {
-        Ok(n) if n.iter().any(|x| x.mesh.is_some()) => n,
+    let fbx::Rig { nodes, bones } = match fbx::import_rig(bytes) {
+        Ok(r) if r.nodes.iter().any(|x| x.mesh.is_some()) => r,
         mesh_res => {
             // Animation-only FBX: import as a KeyframeSequence so it can be
             // loaded into the Animation Editor or played on a rig.
@@ -270,12 +270,25 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
     let root = dom.root_ref();
     let model = dom.insert(root, InstanceBuilder::new("Model").with_name(stem.to_string()));
     let mut made: Vec<Ref> = Vec::with_capacity(nodes.len());
+    // MeshParts skinned to the file's skeleton, with their bounding-box centres.
+    let mut skinned: Vec<(Ref, Vec3)> = Vec::new();
 
     for (i, n) in nodes.iter().enumerate() {
         let parent = n.parent.and_then(|p| made.get(p).copied()).unwrap_or(model);
+        if n.bone.is_some() {
+            // A skeleton bone becomes a Bone under the skinned MeshPart (below),
+            // not an instance here; what hangs under it hangs from its parent.
+            made.push(parent);
+            continue;
+        }
         let r = match &n.mesh {
             Some(g) => {
-                let mesh_uri = register_uri(&format!("fbx_{i}.mesh"), fbx::mesh_v2(g));
+                let skin = n.skin.as_ref().filter(|_| !bones.is_empty());
+                let mesh_bytes = match skin {
+                    Some(sk) => fbx::mesh_v4_skinned(g, sk, &bones),
+                    None => fbx::mesh_v2(g),
+                };
+                let mesh_uri = register_uri(&format!("fbx_{i}.mesh"), mesh_bytes);
                 let tex_uri = n.texture.as_ref().and_then(|(tex_name, data)| {
                     if !data.is_empty() {
                         Some(register_uri(&format!("fbx_{i}.tex"), data.clone()))
@@ -292,7 +305,11 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
                     n.name.clone()
                 };
                 let b = mesh_part_builder(&name, &mesh_uri, tex_uri.as_deref(), centre, size, color, 0.0);
-                dom.insert(parent, b)
+                let part = dom.insert(parent, b);
+                if skin.is_some() {
+                    skinned.push((part, centre));
+                }
+                part
             }
             None => dom.insert(
                 parent,
@@ -305,6 +322,22 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
         };
         made.push(r);
     }
+    // The skeleton hangs under the first skinned MeshPart, as Studio's importer
+    // puts an imported rig's Bones under its root part; the other skinned
+    // MeshParts are welded to it so they are one assembly and follow the same
+    // Bones (the renderer finds a part's Bones through its jointed assembly).
+    if let Some(&(root, centre)) = skinned.first() {
+        insert_fbx_bones(&mut dom, root, centre, &bones);
+        for &(part, _) in &skinned[1..] {
+            dom.insert(
+                part,
+                InstanceBuilder::new("WeldConstraint")
+                    .with_name("SkinWeld")
+                    .with_property("Part0", Variant::Ref(part))
+                    .with_property("Part1", Variant::Ref(root)),
+            );
+        }
+    }
     // If the FBX also carries animation tracks, attach a KeyframeSequence under
     // AnimSaves so the Animation Editor can load it straight away.
     if let Ok(clip) = fbx_anim::read(bytes, true) {
@@ -314,6 +347,45 @@ fn import_fbx_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<We
         }
     }
     Ok(dom)
+}
+
+/// A glam rotation and position as a `CFrame` (rows of the rotation).
+fn cframe_of(rot: Mat3, pos: Vec3) -> CFrame {
+    CFrame::new(
+        Vector3::new(pos.x, pos.y, pos.z),
+        Matrix3::new(
+            Vector3::new(rot.x_axis.x, rot.y_axis.x, rot.z_axis.x),
+            Vector3::new(rot.x_axis.y, rot.y_axis.y, rot.z_axis.y),
+            Vector3::new(rot.x_axis.z, rot.y_axis.z, rot.z_axis.z),
+        ),
+    )
+}
+
+/// The skeleton as Bone instances under `root`, a MeshPart centred on
+/// `centre`: each bone's CFrame is its bind frame relative to its parent bone
+/// (a root bone: relative to the MeshPart), Transform identity, so the skin
+/// is undeformed until something poses the Bones. Names match the mesh's
+/// bones, which is how the renderer binds them.
+fn insert_fbx_bones(dom: &mut WeakDom, root: Ref, centre: Vec3, bones: &[fbx::RigBone]) {
+    let mut made: Vec<Ref> = Vec::with_capacity(bones.len());
+    for b in bones {
+        let up = b.parent.and_then(|p| Some((made.get(p).copied()?, bones.get(p)?)));
+        let (parent, rot, pos) = match up {
+            Some((r, pb)) => {
+                let inv = pb.rot.transpose();
+                (r, inv * b.rot, inv * (b.pos - pb.pos))
+            }
+            None => (root, b.rot, b.pos - centre),
+        };
+        let r = dom.insert(
+            parent,
+            InstanceBuilder::new("Bone")
+                .with_name(b.name.clone())
+                .with_property("CFrame", Variant::CFrame(cframe_of(rot, pos)))
+                .with_property("Transform", Variant::CFrame(cframe_of(Mat3::IDENTITY, Vec3::ZERO))),
+        );
+        made.push(r);
+    }
 }
 
 fn build_keyframe_sequence_dom(stem: &str, clip: &fbx_anim::Clip) -> Result<WeakDom, String> {
@@ -798,7 +870,7 @@ fn import_gltf_dom(stem: &str, bytes: &[u8], src: SiblingSource<'_>) -> Result<W
                         };
                         out_prims.push(PrimOut {
                             name: prim_name,
-                            geom: fbx::Geometry { positions, normals, uvs },
+                            geom: fbx::Geometry { positions, normals, uvs, ..Default::default() },
                             color,
                             // glTF 2.0 OPAQUE (also the default) ignores
                             // baseColorFactor.a, even when it is zero.
@@ -2178,6 +2250,31 @@ fn resolve_asset(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn skinned_fbx_imports_as_bones_under_a_skinned_meshpart() {
+        let bytes = fbx::skinned_sample();
+        let dom = import_local_bytes("Rig.fbx", &bytes, None, TargetKind::Workspace).unwrap();
+        let part = dom.descendants().find(|i| i.class == "MeshPart").expect("MeshPart");
+        let bones: Vec<_> = dom.descendants().filter(|i| i.class == "Bone").collect();
+        assert_eq!(bones.len(), 3);
+        // The limb nodes are Bones now, not Models.
+        assert!(!dom
+            .descendants()
+            .any(|i| i.class == "Model" && matches!(i.name.as_str(), "Root" | "Arm" | "Hand")));
+        let root = bones.iter().find(|b| b.name == "Root").unwrap();
+        assert_eq!(root.parent(), part.referent());
+        let arm = bones.iter().find(|b| b.name == "Arm").unwrap();
+        assert_eq!(arm.parent(), root.referent());
+        let hand = bones.iter().find(|b| b.name == "Hand").unwrap();
+        assert_eq!(hand.parent(), arm.referent());
+        // The mesh carries the same bones, so the renderer binds them by name.
+        let uri = doc::content_string(part.properties.get(&"MeshId".into()).cloned()).unwrap();
+        let mesh_bytes = assets::generated(&uri).unwrap();
+        let skin = mesh::parse(&mesh_bytes[..]).unwrap().skin.expect("skinned mesh");
+        let names: Vec<&str> = skin.bones.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, ["Root", "Arm", "Hand"]);
+    }
 
     #[test]
     fn imports_obj_mesh_as_meshpart() {
